@@ -5,7 +5,10 @@ import {
   existsSync,
   writeFileSync,
   unlinkSync,
+  linkSync,
+  rmSync,
 } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { dirname, join, resolve, isAbsolute } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -70,7 +73,8 @@ function resolveOutputPath(opts) {
 function ensureWritableDirSync(dir) {
   try {
     mkdirSync(dir, { recursive: true });
-    const test = join(dir, '.dbsync-write-test');
+    // Unique per invocation: concurrent exports must not unlink each other's probe.
+    const test = join(dir, `.dbsync-write-test.${process.pid}-${randomBytes(4).toString('hex')}`);
     writeFileSync(test, 'ok');
     unlinkSync(test);
   } catch {
@@ -176,7 +180,9 @@ export async function runExport(globalOpts, cmdOpts) {
   ui.infoLine(`${ui.icons.link} Connected to ${masked}`);
 
   const compressStream = createCompressStream(compress, level);
-  const writeStream = createWriteStream(filePath);
+  // Dump into an exclusively created temp file; publish only after a clean exit.
+  const tmpPath = `${filePath}.${process.pid}-${randomBytes(6).toString('hex')}.tmp`;
+  const writeStream = createWriteStream(tmpPath, { flags: 'wx' });
 
   const dumpOpts = {
     schemaOnly: !!cmdOpts.schemaOnly,
@@ -184,12 +190,30 @@ export async function runExport(globalOpts, cmdOpts) {
     tables,
   };
 
-  await runDumpPipeline(parsed, dumpOpts, compressStream, writeStream, {
-    verbose: globalOpts.verbose,
-  });
+  try {
+    await runDumpPipeline(parsed, dumpOpts, compressStream, writeStream, {
+      verbose: globalOpts.verbose,
+    });
+    // linkSync fails with EEXIST when the final file exists: never overwrite.
+    try {
+      linkSync(tmpPath, filePath);
+    } catch (e) {
+      if (e?.code === 'EEXIST') {
+        throw new FileSystemError(
+          `Output file already exists: ${filePath}`,
+          'Another export published it first; choose another --output or remove the file'
+        );
+      }
+      throw e;
+    }
+  } finally {
+    rmSync(tmpPath, { force: true });
+  }
 
   const st = statSync(filePath);
   const compLabel = compress ? `gzip (level ${level})` : 'none';
-  ui.success(`Exported to: ${filePath}`);
+  ui.success('Export complete');
   ui.infoLine(`${ui.icons.chart} Size: ${formatBytes(st.size)} | Compression: ${compLabel}`);
+  // Last stdout line: the published path, for scripts.
+  ui.infoLine(filePath);
 }
